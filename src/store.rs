@@ -1,12 +1,17 @@
 //! "Remember me": the account's email and password, encrypted with a random secret key.
 //!
-//! - `~/.local/share/webmail/secret.key`: 32 random bytes, created on the first save (mode 0600).
-//! - `~/.config/webmail/credentials`:     `MAGIC || nonce(24) || XChaCha20-Poly1305(email \0 password)`.
+//! The ciphertext, `MAGIC || nonce(24) || XChaCha20-Poly1305(email \0 password)`, goes to
+//! `<config dir>/webmail/credentials`. The 32-byte key is kept apart from it:
 //!
-//! The key and the ciphertext live in different directories, so copying one of them (a dotfiles
-//! repo, a backup of ~/.config) does not leak the password. Anyone who can read both files as this
-//! user can decrypt them: this protects against leaks of a single file, not against a compromised
-//! account.
+//! | OS      | credentials                                    | secret key                                |
+//! | ------- | ---------------------------------------------- | ----------------------------------------- |
+//! | Linux   | `~/.config/webmail/credentials`                | `~/.local/share/webmail/secret.key`       |
+//! | macOS   | `~/Library/Application Support/webmail/credentials` | Keychain item "webmail" / "secret-key" |
+//! | Windows | `%APPDATA%\webmail\credentials` (roaming)       | `%LOCALAPPDATA%\webmail\secret.key`        |
+//!
+//! A leak of one place (a dotfiles repo, a backup, a roaming profile) does not reveal the password.
+//! Anyone who can read both as this user can decrypt them: this protects against leaks of a single
+//! location, not against a compromised account.
 
 use std::fs;
 use std::io::Write;
@@ -25,19 +30,86 @@ pub struct Credentials {
     pub password: String,
 }
 
-/// Where the two files live. Tests point this at a temp dir.
+/// Where the secret key is kept.
+enum KeyStore {
+    File(PathBuf),
+    #[cfg(target_os = "macos")]
+    Keychain,
+}
+
+#[cfg(target_os = "macos")]
+const KEYCHAIN_SERVICE: &str = "webmail";
+#[cfg(target_os = "macos")]
+const KEYCHAIN_ACCOUNT: &str = "secret-key";
+#[cfg(target_os = "macos")]
+const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
+
+impl KeyStore {
+    fn read(&self) -> Result<Option<Vec<u8>>> {
+        match self {
+            KeyStore::File(path) => match fs::read(path) {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+            },
+            #[cfg(target_os = "macos")]
+            KeyStore::Keychain => {
+                match security_framework::passwords::get_generic_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT) {
+                    Ok(bytes) => Ok(Some(bytes)),
+                    Err(e) if e.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(None),
+                    Err(e) => Err(anyhow!("reading the secret key from the Keychain: {e}")),
+                }
+            }
+        }
+    }
+
+    fn write(&self, key: &[u8]) -> Result<()> {
+        match self {
+            KeyStore::File(path) => write_private(path, key),
+            #[cfg(target_os = "macos")]
+            KeyStore::Keychain => {
+                security_framework::passwords::set_generic_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, key)
+                    .map_err(|e| anyhow!("saving the secret key to the Keychain: {e}"))
+            }
+        }
+    }
+
+    /// Returns whether a key was there.
+    fn delete(&self) -> Result<bool> {
+        match self {
+            KeyStore::File(path) => match fs::remove_file(path) {
+                Ok(()) => Ok(true),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(e).with_context(|| format!("removing {}", path.display())),
+            },
+            #[cfg(target_os = "macos")]
+            KeyStore::Keychain => {
+                match security_framework::passwords::delete_generic_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT) {
+                    Ok(()) => Ok(true),
+                    Err(e) if e.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(false),
+                    Err(e) => Err(anyhow!("removing the secret key from the Keychain: {e}")),
+                }
+            }
+        }
+    }
+}
+
+/// Where the key and the ciphertext live. Tests point this at a temp dir.
 struct Paths {
-    key: PathBuf,
+    key: KeyStore,
     credentials: PathBuf,
 }
 
 fn default_paths() -> Result<Paths> {
-    let data = dirs::data_dir().context("no data directory (is $HOME set?)")?;
     let config = dirs::config_dir().context("no config directory (is $HOME set?)")?;
-    Ok(Paths {
-        key: data.join("webmail").join("secret.key"),
-        credentials: config.join("webmail").join("credentials"),
-    })
+    #[cfg(target_os = "macos")]
+    let key = KeyStore::Keychain;
+    // Linux: ~/.local/share. Windows: %LOCALAPPDATA%, which (unlike %APPDATA%) never roams.
+    #[cfg(not(target_os = "macos"))]
+    let key = KeyStore::File(
+        dirs::data_local_dir().context("no data directory (is $HOME set?)")?.join("webmail").join("secret.key"),
+    );
+    Ok(Paths { key, credentials: config.join("webmail").join("credentials") })
 }
 
 /// Writes `data` to `path` with mode 0600, via a temp file and rename so a crash never leaves a
@@ -65,24 +137,19 @@ fn write_private(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn load_key(path: &Path) -> Result<Option<Key<XChaCha20Poly1305>>> {
-    match fs::read(path) {
-        Ok(bytes) => {
-            let key = Key::<XChaCha20Poly1305>::try_from(bytes.as_slice())
-                .map_err(|_| anyhow!("{} is corrupt (expected 32 bytes)", path.display()))?;
-            Ok(Some(key))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
-    }
+fn load_key(store: &KeyStore) -> Result<Option<Key<XChaCha20Poly1305>>> {
+    let Some(bytes) = store.read()? else { return Ok(None) };
+    let key = Key::<XChaCha20Poly1305>::try_from(bytes.as_slice())
+        .map_err(|_| anyhow!("the secret key is corrupt (expected 32 bytes)"))?;
+    Ok(Some(key))
 }
 
-fn load_or_create_key(path: &Path) -> Result<Key<XChaCha20Poly1305>> {
-    if let Some(key) = load_key(path)? {
+fn load_or_create_key(store: &KeyStore) -> Result<Key<XChaCha20Poly1305>> {
+    if let Some(key) = load_key(store)? {
         return Ok(key);
     }
     let key = Key::<XChaCha20Poly1305>::generate();
-    write_private(path, key.as_slice())?;
+    store.write(key.as_slice())?;
     Ok(key)
 }
 
@@ -143,15 +210,9 @@ pub fn forget() -> Result<bool> {
 }
 
 fn forget_at(paths: &Paths) -> Result<bool> {
-    let mut removed = false;
-    for path in [&paths.credentials, &paths.key] {
-        match fs::remove_file(path) {
-            Ok(()) => removed = true,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e).with_context(|| format!("removing {}", path.display())),
-        }
-    }
-    Ok(removed)
+    let removed_creds = KeyStore::File(paths.credentials.clone()).delete()?;
+    let removed_key = paths.key.delete()?;
+    Ok(removed_creds || removed_key)
 }
 
 #[cfg(test)]
@@ -161,7 +222,15 @@ mod tests {
     fn temp_paths(name: &str) -> Paths {
         let dir = std::env::temp_dir().join(format!("webmail-test-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        Paths { key: dir.join("data/secret.key"), credentials: dir.join("config/credentials") }
+        Paths { key: KeyStore::File(dir.join("data/secret.key")), credentials: dir.join("config/credentials") }
+    }
+
+    fn key_file(p: &Paths) -> &Path {
+        match &p.key {
+            KeyStore::File(path) => path,
+            #[cfg(target_os = "macos")]
+            KeyStore::Keychain => unreachable!(),
+        }
     }
 
     #[test]
@@ -176,7 +245,7 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(fs::metadata(&p.key).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(fs::metadata(key_file(&p)).unwrap().permissions().mode() & 0o777, 0o600);
             assert_eq!(fs::metadata(&p.credentials).unwrap().permissions().mode() & 0o777, 0o600);
         }
 
@@ -184,9 +253,9 @@ mod tests {
         assert_eq!((back.email.as_str(), back.password.as_str()), (creds.email.as_str(), creds.password.as_str()));
 
         // Saving again reuses the key; a new nonce gives a different file.
-        let key_before = fs::read(&p.key).unwrap();
+        let key_before = fs::read(key_file(&p)).unwrap();
         save_at(&p, &creds).unwrap();
-        assert_eq!(fs::read(&p.key).unwrap(), key_before);
+        assert_eq!(fs::read(key_file(&p)).unwrap(), key_before);
         assert_ne!(fs::read(&p.credentials).unwrap(), raw);
 
         assert!(forget_at(&p).unwrap());
@@ -206,10 +275,10 @@ mod tests {
         assert!(load_at(&p).is_err());
 
         save_at(&p, &Credentials { email: "a@b".into(), password: "x".into() }).unwrap();
-        fs::write(&p.key, [7u8; 32]).unwrap();
+        fs::write(key_file(&p), [7u8; 32]).unwrap();
         assert!(load_at(&p).is_err());
 
-        fs::remove_file(&p.key).unwrap();
+        fs::remove_file(key_file(&p)).unwrap();
         assert!(load_at(&p).is_err(), "credentials without key must be an error, not 'nothing saved'");
         forget_at(&p).unwrap();
     }

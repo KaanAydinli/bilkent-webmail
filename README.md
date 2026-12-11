@@ -5,9 +5,14 @@ and only reads mail: no sending and no AI.
 
 ## Install
 
+Works on Linux, macOS and Windows. Needs [Rust](https://rustup.rs) and a C compiler (for the TLS library):
+on macOS `xcode-select --install`, on Windows the Visual Studio Build Tools that rustup offers to install.
+
 ```bash
-cargo install --path . --root ~/.local    # puts `webmail` in ~/.local/bin
+cargo install --path .    # puts `webmail` in ~/.cargo/bin, which rustup adds to PATH
 ```
+
+Use a terminal with Unicode support (any Linux terminal, macOS Terminal or iTerm2, Windows Terminal).
 
 ## Use
 
@@ -26,18 +31,22 @@ Opening a message marks it as read on the server, like the old app did.
 
 ## Remember me
 
-When *Remember me* is checked, the login is encrypted with XChaCha20-Poly1305 under a random 256-bit secret key:
+When *Remember me* is checked, the login is encrypted with XChaCha20-Poly1305 under a random 256-bit secret key.
+The encrypted login and the key are stored in different places:
 
-| File | Content |
-| ---- | ------- |
-| `~/.local/share/webmail/secret.key` | the secret key (mode 0600) |
-| `~/.config/webmail/credentials`     | nonce + encrypted `email, password` (mode 0600) |
+| OS      | Encrypted login | Secret key |
+| ------- | --------------- | ---------- |
+| Linux   | `~/.config/webmail/credentials` (mode 0600) | `~/.local/share/webmail/secret.key` (mode 0600) |
+| macOS   | `~/Library/Application Support/webmail/credentials` (mode 0600) | Keychain, item `webmail` |
+| Windows | `%APPDATA%\webmail\credentials` | `%LOCALAPPDATA%\webmail\secret.key` (does not roam) |
+
+On macOS the first run after each rebuild may ask whether `webmail` may use its Keychain item; choose *Always Allow*.
 
 Later runs log in with it without asking. If the saved login stops working (for example after a password change),
 the login screen comes back. Signing in with the box unchecked deletes the saved login.
 
-The two files live in different directories, so a leak of one (a dotfiles repo, a backup of `~/.config`) does not
-reveal the password. Someone who can read both files as your user can decrypt them.
+A leak of one place (a dotfiles repo, a backup, a roaming profile) does not reveal the password. Someone who can read
+both as your user can decrypt them.
 
 ## Code
 
